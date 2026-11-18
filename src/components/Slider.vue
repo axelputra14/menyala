@@ -1,17 +1,22 @@
-<script setup>
+<script setup lang="ts">
 import { onMounted, onUnmounted, nextTick, watch } from "vue";
-import { useKeenSlider } from "keen-slider/vue.es";
+import {
+  useKeenSlider,
+  type KeenSliderOptions,
+  type KeenSliderPlugin,
+} from "keen-slider/vue.es";
 import "keen-slider/keen-slider.min.css";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { useFetchStore } from "../stores/fetch";
-
-import { convertFileSrc } from "@tauri-apps/api/core";
-import { invoke } from "@tauri-apps/api/core";
+import type { AppEntry } from "../types/app";
 
 const fetchStore = useFetchStore();
 
-// const loading = ref(true);
-
-const emit = defineEmits(["hover", "leave", "error"]);
+const emit = defineEmits<{
+  hover: [name: string];
+  leave: [];
+  error: [message: string];
+}>();
 
 const SLIDE_SPACING = 32;
 const MAX_SCALE = 1.5;
@@ -22,24 +27,23 @@ const EASE = 0.2; // share of the remaining distance covered per frame on enter/
 let pointerX = 0;
 let pointerInside = false;
 let strength = 0; // 0 = at rest, 1 = fully lifted
-let nearestIndex = null;
-let frame = null;
+let nearestIndex: number | null = null;
+let frame: number | null = null;
 
-function slideCenter(slide) {
+function slideCenter(slide: HTMLElement): number {
   const rect = slide.getBoundingClientRect();
   return rect.left + rect.width / 2;
 }
 
-function updateTooltip(centers) {
-  let nearest = null;
-  centers.forEach((center, index) => {
-    if (
-      nearest === null ||
-      Math.abs(center - pointerX) < Math.abs(centers[nearest] - pointerX)
-    ) {
-      nearest = index;
-    }
-  });
+// centers is never empty here: renderLift only calls this when there are slides
+function updateTooltip(centers: number[]) {
+  const nearest = centers.reduce(
+    (best, center, index) =>
+      Math.abs(center - pointerX) < Math.abs(centers[best] - pointerX)
+        ? index
+        : best,
+    0,
+  );
 
   const app = fetchStore.appList[nearest];
   if (nearest !== nearestIndex && app) {
@@ -73,7 +77,7 @@ function renderLift() {
       img.style.transform = amount
         ? `translateY(${-MAX_LIFT * amount}px) scale(${1 + (MAX_SCALE - 1) * amount})`
         : "";
-      img.style.zIndex = amount ? Math.round(lift * 10) : "";
+      img.style.zIndex = amount ? String(Math.round(lift * 10)) : "";
     });
 
     if (pointerInside) updateTooltip(centers);
@@ -86,7 +90,7 @@ function requestLift() {
   if (frame === null) frame = requestAnimationFrame(renderLift);
 }
 
-function onPointerMove(event) {
+function onPointerMove(event: PointerEvent) {
   pointerX = event.clientX;
   pointerInside = true;
   requestLift();
@@ -99,7 +103,7 @@ function onPointerLeave() {
   requestLift();
 }
 
-function launchApp(app) {
+function launchApp(app: AppEntry) {
   // launch slightly after the click
   setTimeout(() => {
     invoke("launch_app", { exe: app.exe }).catch((err) => {
@@ -109,19 +113,21 @@ function launchApp(app) {
     });
   }, 40);
 }
-const wheelControls = (slider) => {
-  let touchTimeout;
+
+// Turns mouse-wheel scrolling into keen-slider drags
+const wheelControls: KeenSliderPlugin = (slider) => {
+  let touchTimeout: ReturnType<typeof setTimeout> | undefined;
   let position = { x: 0 };
   let wheelActive = true;
 
-  const dispatch = (e, name) => {
+  const dispatch = (e: WheelEvent, name: string) => {
     position.x -= e.deltaY;
     slider.container.dispatchEvent(
       new CustomEvent(name, { detail: { x: position.x, y: 0 } }),
     );
   };
 
-  const eventWheel = (e) => {
+  const eventWheel = (e: WheelEvent) => {
     e.preventDefault();
     if (!wheelActive) {
       position = { x: 0 };
@@ -141,14 +147,21 @@ const wheelControls = (slider) => {
   });
 };
 
-const sliderOptions = {
+const sliderOptions: KeenSliderOptions = {
   loop: true,
   mode: "free-snap",
   rubberband: true,
   slides: { perView: 8, spacing: SLIDE_SPACING },
 };
 
-const [container, slider] = useKeenSlider(sliderOptions, [wheelControls]);
+const [container, slider] = useKeenSlider<HTMLDivElement>(sliderOptions, [
+  wheelControls,
+]);
+
+// hands the slider element to keen-slider (refs are set before its onMounted reads it)
+function setContainer(el: unknown) {
+  container.value = (el as HTMLDivElement | null) ?? undefined;
+}
 
 // Passing options (instead of a bare update()) fires "optionsChanged", which makes
 // keen-slider's renderer re-read the slide elements in their new DOM order.
@@ -164,6 +177,7 @@ watch(
 );
 
 onMounted(async () => {
+  // show the saved list straight away, then again once icons are re-resolved
   await fetchStore.getApps();
   await fetchStore.refreshApps();
 });
@@ -181,16 +195,16 @@ onUnmounted(() => {
     @pointerleave="onPointerLeave"
   >
     <div class="hover-zone"></div>
-    <div ref="container" class="keen-slider">
+    <div :ref="setContainer" class="keen-slider">
       <div
         v-for="app in fetchStore.appList"
-        :key="app.id ?? app.exe"
+        :key="app.id"
         class="keen-slider__slide slide-items"
         @click="launchApp(app)"
       >
         <img
           :src="app.icon ? convertFileSrc(app.icon) : '/tauri.svg'"
-          v-bind:alt="app.name"
+          :alt="app.name"
           width="64"
           height="64"
         />
@@ -200,17 +214,6 @@ onUnmounted(() => {
 </template>
 
 <style>
-/* .tooltip-container {
-
-} */
-
-body {
-  margin: 0;
-  font-family: "Inter", sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-}
-
 .slider-wrapper {
   position: relative; /* needed for overlays */
   background: rgba(0, 0, 0, 0.3);
@@ -243,7 +246,6 @@ body {
     rgba(0, 0, 0, 0.3),
     rgba(255, 255, 255, 0.01)
   );
-  border-radius: 1.5rem;
 }
 
 .slider-wrapper::after {
@@ -253,7 +255,6 @@ body {
     rgba(0, 0, 0, 0.3),
     rgba(255, 255, 255, 0.01)
   );
-  border-radius: 1.5rem;
 }
 
 /* keeps the dock hovered while the cursor is between lifted icons, above the wrapper */
@@ -266,7 +267,7 @@ body {
 }
 
 .keen-slider {
-  overflow: visible !important; /* no mask anymore */
+  overflow: visible !important; /* lifted icons grow past the slider's edges */
 }
 
 .keen-slider__slide {
@@ -275,6 +276,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
+  cursor: pointer;
 }
 
 .keen-slider__slide img {
@@ -283,23 +285,13 @@ body {
   object-fit: cover;
 }
 
-.keen-slider__slide:hover {
-  cursor: pointer;
-}
-
 .slide-items {
   overflow: visible !important;
-  position: relative; /* tooltip positions relative to icon */
+  position: relative;
 }
 
-.slide-items svg,
 .slide-items img {
   transform-origin: 50% 100%;
   will-change: transform;
-}
-
-.slide-items svg.loading,
-.slide-items img.loading {
-  animation: 1s loading ease-in infinite;
 }
 </style>

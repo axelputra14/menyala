@@ -13,34 +13,24 @@ const tooltipText = ref("");
 const tooltipVisible = ref(false);
 const editorVisible = ref(false);
 
-let unlistenShowEditor: UnlistenFn | undefined;
-let unlistenAppsUpdated: UnlistenFn | undefined;
-let unlistenRefreshFailed: UnlistenFn | undefined;
+let unlisteners: UnlistenFn[] = [];
 
 onMounted(async () => {
-  unlistenShowEditor = await listen("show-editor", () => {
-    editorVisible.value = true;
-  });
-  // tray "Refresh Apps" runs in the backend and pushes the result here
-  unlistenAppsUpdated = await listen<AppEntry[]>("apps-updated", (event) => {
-    fetchStore.appList = event.payload;
-  });
-  unlistenRefreshFailed = await listen<string>("apps-refresh-failed", (event) => {
-    showError(`Refresh failed: ${event.payload}`);
-  });
+  unlisteners = await Promise.all([
+    listen("show-editor", () => {
+      editorVisible.value = true;
+    }),
+    // tray "Refresh Apps" runs in the backend and pushes the result here
+    listen<AppEntry[]>("apps-updated", (event) => {
+      fetchStore.appList = event.payload;
+    }),
+    listen<string>("apps-refresh-failed", (event) => {
+      showError(`Refresh failed: ${event.payload}`);
+    }),
+  ]);
 });
 
-onUnmounted(() => {
-  if (unlistenShowEditor) {
-    unlistenShowEditor();
-  }
-  if (unlistenAppsUpdated) {
-    unlistenAppsUpdated();
-  }
-  if (unlistenRefreshFailed) {
-    unlistenRefreshFailed();
-  }
-});
+onUnmounted(() => unlisteners.forEach((unlisten) => unlisten()));
 
 function showTooltip(text: string) {
   tooltipText.value = text;
@@ -80,7 +70,8 @@ function showError(text: string) {
 
 <style>
 :root {
-  font-family: "Open Sans", Inter, Avenir, Helvetica, Arial, sans-serif;
+  /* the one font setting for the whole app; the font is bundled in main.ts */
+  font-family: "Open Sans Variable", "Open Sans", Avenir, Helvetica, Arial, sans-serif;
 
   font-size: 16px;
 
@@ -113,6 +104,7 @@ function showError(text: string) {
 }
 
 body {
+  margin: 0;
   overflow: hidden; /* Hide scrollbars */
 }
 </style>

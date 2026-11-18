@@ -4,20 +4,16 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
-use tauri::{Manager, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use serde::{Deserialize, Serialize};
-use std::{fs};
-use std::path::PathBuf;
-use sha2::{Sha384, Digest};
-use std::path::Path;
-use std::os::windows::prelude::OsStrExt;
-use windows::Win32::{Graphics::Gdi::{DeleteObject, GetDC, ReleaseDC}}; // Import GetDC and DeleteObject
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::fs::OpenOptions;
+use std::os::windows::prelude::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use sha2::{Sha384, Digest};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_positioner::{WindowExt, Position};
-use tauri::AppHandle;
 use anyhow::{Result, Context};
 
 use windows::{
@@ -29,7 +25,7 @@ use windows::{
                 SHGetImageList, SHIL_JUMBO, SHGetFileInfoW,
                 ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOASYNC, SEE_MASK_FLAG_NO_UI},
             WindowsAndMessaging::{
-                HICON, GetIconInfo, ICONINFO, SW_SHOWNORMAL,
+                HICON, GetIconInfo, ICONINFO, SW_SHOWNORMAL, DestroyIcon,
                 FindWindowW, GetWindow, GetWindowLongW, SetWindowLongPtrW, SetWindowPos,
                 GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER,
                 HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -41,6 +37,7 @@ use windows::{
             REPLACE_FILE_FLAGS,
         },
         Graphics::Gdi::{
+            DeleteObject, GetDC, ReleaseDC,
             GetObjectW, GetDIBits,
             BITMAP, BITMAPINFO, BITMAPINFOHEADER,
             DIB_RGB_COLORS,
@@ -55,15 +52,26 @@ use image::codecs::png::PngEncoder;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AppEntry {
+    /// Stable identity for the frontend; entries saved without one get one on load.
     #[serde(default)]
-    pub id: Option<String>,
+    pub id: String,
     pub name: String,
     pub exe: String,
     pub publisher: String,
     pub icon: Option<String>, // null in JSON → None in Rust
 }
 
+/// Window size while showing the dock; matches the window size in `tauri.conf.json`.
+const DOCK_SIZE: (u32, u32) = (650, 210);
+/// Window size while the app editor is open.
+const EDITOR_SIZE: (u32, u32) = (1050, 1050);
+
 static SAVE_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Turns an internal error into the plain string a Tauri command returns, keeping its context chain.
+fn to_cmd_err(err: anyhow::Error) -> String {
+    format!("{err:#}")
+}
 
 fn path_to_wide(path: &Path) -> Vec<u16> {
     path.as_os_str()
@@ -72,34 +80,54 @@ fn path_to_wide(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-fn hicon_to_png_bytes(icon: HICON) -> anyhow::Result<Vec<u8>> {
+/// The color and mask bitmaps behind an HICON, freed automatically when dropped.
+struct IconBitmaps {
+    info: ICONINFO,
+    bitmap: BITMAP,
+}
+
+impl IconBitmaps {
+    fn read(icon: HICON) -> Result<Self> {
+        let mut info = ICONINFO::default();
+        unsafe { GetIconInfo(icon, &mut info) }.context("GetIconInfo failed")?;
+        // From here on Drop owns the two bitmaps, so every early return below frees them
+        let mut bitmaps = Self { info, bitmap: BITMAP::default() };
+
+        let read = unsafe {
+            GetObjectW(
+                bitmaps.info.hbmColor.into(),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bitmaps.bitmap as *mut BITMAP as *mut std::ffi::c_void),
+            )
+        };
+        if read == 0 {
+            anyhow::bail!("GetObjectW failed");
+        }
+        Ok(bitmaps)
+    }
+
+    fn area(&self) -> i32 {
+        self.bitmap.bmWidth * self.bitmap.bmHeight
+    }
+}
+
+impl Drop for IconBitmaps {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.info.hbmColor.into());
+            let _ = DeleteObject(self.info.hbmMask.into());
+        }
+    }
+}
+
+fn hicon_to_png_bytes(icon: HICON) -> Result<Vec<u8>> {
+    let bitmaps = IconBitmaps::read(icon)?;
+    let width = bitmaps.bitmap.bmWidth as u32;
+    let height = bitmaps.bitmap.bmHeight as u32;
+
     unsafe {
         //
-        // 1. Read ICONINFO
-        //
-        let mut info = ICONINFO::default();
-        if !GetIconInfo(icon, &mut info).is_ok() {
-            return Err(anyhow::anyhow!("GetIconInfo failed"));
-        }
-
-        //
-        // 2. Read BITMAP dimensions
-        //
-        let mut bmp = BITMAP::default();
-        if GetObjectW(
-            info.hbmColor.into(),
-            std::mem::size_of::<BITMAP>() as i32,
-            Some(&mut bmp as *mut _ as *mut _ as *mut std::ffi::c_void), // Use std::ffi::c_void
-        ) == 0
-        {
-            return Err(anyhow::anyhow!("GetObjectW failed"));
-        }
-
-        let width = bmp.bmWidth as u32;
-        let height = bmp.bmHeight as u32;
-
-        //
-        // 3. Prepare BITMAPINFO for GetDIBits
+        // 1. Prepare BITMAPINFO for GetDIBits
         //
         let mut bi = BITMAPINFO::default();
         bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -110,20 +138,20 @@ fn hicon_to_png_bytes(icon: HICON) -> anyhow::Result<Vec<u8>> {
         bi.bmiHeader.biCompression = BI_RGB.0; // Cast to u32
 
         //
-        // 4. Allocate BGRA buffer
+        // 2. Read the color bitmap as top-down BGRA
         //
         let mut bgra_data = vec![0u8; (width * height * 4) as usize];
 
         let hdc = GetDC(None);
         if hdc.0.is_null() {
-            return Err(anyhow::anyhow!("GetDC failed"));
+            anyhow::bail!("GetDC failed");
         }
 
         let result = GetDIBits(
             hdc,
-            info.hbmColor,
+            bitmaps.info.hbmColor,
             0,
-            height as u32,
+            height,
             Some(bgra_data.as_mut_ptr() as *mut _),
             &mut bi,
             DIB_RGB_COLORS,
@@ -132,53 +160,39 @@ fn hicon_to_png_bytes(icon: HICON) -> anyhow::Result<Vec<u8>> {
         ReleaseDC(None, hdc);
 
         if result == 0 {
-            return Err(anyhow::anyhow!("GetDIBits failed"));
+            anyhow::bail!("GetDIBits failed");
         }
 
         //
-        // 5. BGRA → RGBA
+        // 3. BGRA → RGBA
         //
         for px in bgra_data.chunks_exact_mut(4) {
             px.swap(0, 2); // B ↔ R
         }
 
         //
-        // 6. Encode PNG using PngEncoder (image 0.25+)
+        // 4. Encode PNG using PngEncoder (image 0.25+)
         //
         let img = RgbaImage::from_raw(width, height, bgra_data)
-            .ok_or_else(|| anyhow::anyhow!("Failed to build RGBA image"))?;
+            .context("Failed to build RGBA image")?;
 
         let mut png_bytes = Vec::new();
-        {
-            let encoder = PngEncoder::new(&mut png_bytes);
-            encoder.write_image(
-                img.as_raw(),
-                img.width(),
-                img.height(),
-                image::ColorType::Rgba8.into(), // Convert to ExtendedColorType
-            )?;
-        }
-
-        //
-        // 7. Cleanup icon bitmaps
-        //
-        let _ = DeleteObject(info.hbmColor.into());
-        let _ = DeleteObject(info.hbmMask.into());
+        PngEncoder::new(&mut png_bytes).write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ColorType::Rgba8.into(), // Convert to ExtendedColorType
+        )?;
 
         Ok(png_bytes)
     }
 }
 
-fn extract_shell_hicon(path: &std::path::Path) -> anyhow::Result<HICON> {
+fn extract_shell_hicon(path: &Path) -> Result<HICON> {
     unsafe {
         let _com = ComApartment::initialize()?;
 
-        // Convert path to UTF-16
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide = path_to_wide(path);
 
         // 1. Ask Shell for system icon index
         let mut info = SHFILEINFOW::default();
@@ -215,7 +229,7 @@ fn extract_shell_hicon(path: &std::path::Path) -> anyhow::Result<HICON> {
 struct ComApartment;
 
 impl ComApartment {
-    fn initialize() -> anyhow::Result<Self> {
+    fn initialize() -> Result<Self> {
         unsafe {
             let result = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             if result.is_err() {
@@ -236,15 +250,8 @@ impl Drop for ComApartment {
 }
 
 
-fn extract_largest_hicon(path: &std::path::Path) -> anyhow::Result<HICON> {
-    //
-    // Convert path → UTF-16
-    //
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+fn extract_largest_hicon(path: &Path) -> Result<HICON> {
+    let wide = path_to_wide(path);
 
     //
     // First call ExtractIconExW with count = 0 to get total icons
@@ -287,77 +294,29 @@ fn extract_largest_hicon(path: &std::path::Path) -> anyhow::Result<HICON> {
     }
 
     //
-    // Determine the largest icon
+    // Pick the icon with the largest bitmap; on ties the first (large before small) wins
     //
-    let mut best: Option<(HICON, i32)> = None;
+    let all_icons = || large_icons.iter().chain(small_icons.iter()).copied();
+    let best_icon = all_icons()
+        .filter(|icon| !icon.0.is_null())
+        .filter_map(|icon| IconBitmaps::read(icon).ok().map(|b| (icon, b.area())))
+        .rev() // max_by_key keeps the last maximum, so walk backwards to keep the first
+        .max_by_key(|&(_, area)| area)
+        .map(|(icon, _)| icon);
 
-    let check_icon = |icon: HICON| -> Option<(HICON, i32)> {
-        if icon.0.is_null() {
-            return None;
-        }
-
-        // Get icon bitmap info
-        let mut info = windows::Win32::UI::WindowsAndMessaging::ICONINFO::default();
-        unsafe {
-            if !GetIconInfo(icon, &mut info).is_ok() {
-                return None;
-            }
-        }
-
-        let mut bmp = BITMAP::default();
-        let ok = unsafe {
-            GetObjectW(
-                info.hbmColor.into(),
-                std::mem::size_of::<BITMAP>() as i32,
-                Some(&mut bmp as *mut _ as *mut _ as *mut std::ffi::c_void),
-            )
-        };
-
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::DeleteObject(info.hbmColor.into());
-            let _ = windows::Win32::Graphics::Gdi::DeleteObject(info.hbmMask.into());
-        }
-
-        if ok == 0 {
-            return None;
-        }
-
-        let size = bmp.bmWidth * bmp.bmHeight;
-        Some((icon, size))
-    };
-
-    // Try large icons first, then fallback to small
-    for icon in large_icons.iter().copied().chain(small_icons.iter().copied()) {
-        if let Some((handle, score)) = check_icon(icon) {
-            match best {
-                None => best = Some((handle, score)),
-                Some((_, best_score)) => {
-                    if score > best_score {
-                        best = Some((handle, score));
-                    }
-                }
-            }
+    //
+    // Destroy every icon handle we are not returning
+    //
+    for icon in all_icons() {
+        if !icon.0.is_null() && Some(icon) != best_icon {
+            unsafe { let _ = DestroyIcon(icon); }
         }
     }
 
-    let Some((best_icon, _)) = best else {
-        anyhow::bail!("Failed to find usable icon");
-    };
-
-    //
-    // Cleanup unused icons (except best one)
-    //
-    for icon_pair in large_icons.into_iter().chain(small_icons.into_iter()) {
-        if icon_pair.0.is_null() || icon_pair == best_icon {
-            continue;
-        }
-        unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon_pair); };
-    }
-
-    Ok(best_icon)
+    best_icon.context("Failed to find usable icon")
 }
 
-fn extract_largest_icon_png(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+fn extract_largest_icon_png(path: &Path) -> Result<Vec<u8>> {
     // 1. Extract best icon handle
     let hicon = extract_shell_hicon(path)
         .or_else(|_| extract_largest_hicon(path))?;
@@ -367,13 +326,13 @@ fn extract_largest_icon_png(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
 
     // 3. Destroy the icon handle (VERY IMPORTANT)
     unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
+        let _ = DestroyIcon(hicon);
     }
 
     Ok(png_bytes)
 }
 
-pub fn save_apps(json_path: &Path, apps: &[AppEntry]) -> anyhow::Result<()> {
+pub fn save_apps(json_path: &Path, apps: &[AppEntry]) -> Result<()> {
     let json = serde_json::to_string_pretty(apps)
         .context("Failed to serialize apps.json")?;
 
@@ -437,79 +396,83 @@ pub fn save_apps(json_path: &Path, apps: &[AppEntry]) -> anyhow::Result<()> {
     write_result
 }
 
-/// Load the working `apps.json` into a Vec<AppEntry>.
-pub fn load_apps(json_path: &PathBuf) -> anyhow::Result<Vec<AppEntry>> {
+/// Load the working `apps.json`, giving any entry without an id a permanent one.
+pub fn load_apps(json_path: &Path) -> Result<Vec<AppEntry>> {
     let data = fs::read_to_string(json_path)?;
-    let apps: Vec<AppEntry> = serde_json::from_str(&data)?;
+    let mut apps: Vec<AppEntry> = serde_json::from_str(&data)?;
+
+    let mut assigned = false;
+    for entry in apps.iter_mut().filter(|entry| entry.id.is_empty()) {
+        entry.id = uuid::Uuid::new_v4().to_string();
+        assigned = true;
+    }
+    // Saved right away so every later load sees the same ids
+    if assigned {
+        save_apps(json_path, &apps)?;
+    }
     Ok(apps)
 }
 
-fn refresh_apps_impl(app: &tauri::AppHandle) -> Result<Vec<AppEntry>, String>{
-    let json_path = ensure_apps_json(&app).map_err(|e| e.to_string())?;
-    let mut apps = load_apps(&json_path).map_err(|e| e.to_string())?;
-
-    // App config dir
-    let app_dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| e.to_string())?;
-
-    // icocache dir
-    let icocache_dir = app_dir.join("icocache");
-    std::fs::create_dir_all(&icocache_dir).map_err(|e| e.to_string())?;
+fn refresh_apps_impl(app: &AppHandle) -> Result<Vec<AppEntry>> {
+    let json_path = ensure_apps_json(app)?;
+    let mut apps = load_apps(&json_path)?;
+    let icocache_dir = ensure_icocache_dir(app)?;
 
     let mut changed = false;
 
     // Always re-resolve the icon: the cache key is cheap to compute and changes
     // whenever the exe path or the exe itself changes, so stale icons get replaced.
     for entry in apps.iter_mut() {
-        let exe_path = std::path::Path::new(&entry.exe);
-        if !exe_path.exists() {
-            if entry.icon.take().is_some() {
-                changed = true;
+        let exe_path = Path::new(&entry.exe);
+        let icon = if exe_path.exists() {
+            match extract_icon_cached(exe_path, &icocache_dir) {
+                Ok(icon_path) => Some(icon_path.to_string_lossy().into_owned()),
+                Err(err) => {
+                    eprintln!("Failed to extract icon for {}: {err:#}", entry.exe);
+                    None
+                }
             }
-            continue;
-        }
+        } else {
+            None
+        };
 
-        match extract_icon_cached(exe_path, &icocache_dir) {
-            Ok(icon_path) => {
-                let icon = Some(icon_path.to_string_lossy().to_string());
-                if entry.icon != icon {
-                    entry.icon = icon;
-                    changed = true;
-                }
-            }
-            Err(err) => {
-                eprintln!(
-                    "Failed to extract icon for {}: {}",
-                    entry.exe, err
-                );
-                if entry.icon.take().is_some() {
-                    changed = true;
-                }
-            }
+        if entry.icon != icon {
+            entry.icon = icon;
+            changed = true;
         }
     }
 
     // Persist only if modified
     if changed {
-        save_apps(&json_path, &apps).map_err(|e| e.to_string())?;
+        save_apps(&json_path, &apps)?;
     }
-    return_position(&app);
     Ok(apps)
 }
 
 #[tauri::command]
-async fn refresh_apps(app: tauri::AppHandle) -> Result<Vec<AppEntry>, String> {
+async fn refresh_apps(app: AppHandle) -> Result<Vec<AppEntry>, String> {
     // Icon extraction is blocking Win32 work; keep it off the main thread
     tauri::async_runtime::spawn_blocking(move || refresh_apps_impl(&app))
         .await
         .map_err(|e| e.to_string())?
+        .map_err(to_cmd_err)
+}
+
+/// Shrinks the window back to the dock and returns it to the bottom of the screen.
+#[tauri::command]
+fn reset_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        // Resize first so BottomCenter is computed from the dock size
+        let _ = win.set_size(tauri::Size::Physical(
+            tauri::PhysicalSize::new(DOCK_SIZE.0, DOCK_SIZE.1)
+        ));
+        let _ = win.move_window(Position::BottomCenter);
+    }
 }
 
 /// Cache key for an exe's icon: path + size + modified time.
 /// Cheap to compute (metadata only) and changes whenever the exe is replaced or updated.
-pub fn icon_cache_key(path: &Path) -> anyhow::Result<String> {
+pub fn icon_cache_key(path: &Path) -> Result<String> {
     let metadata = fs::metadata(path)?;
     let modified = metadata
         .modified()?
@@ -546,18 +509,20 @@ pub fn ensure_icocache_dir(app: &AppHandle) -> Result<PathBuf> {
 }
 
 #[tauri::command]
-fn get_apps(app: tauri::AppHandle) -> Result<Vec<AppEntry>, String> {
-    let json_path = ensure_apps_json(&app).map_err(|e| e.to_string())?;
-    load_apps(&json_path).map_err(|e| e.to_string())
+fn get_apps(app: AppHandle) -> Result<Vec<AppEntry>, String> {
+    ensure_apps_json(&app)
+        .and_then(|json_path| load_apps(&json_path))
+        .map_err(to_cmd_err)
 }
 
 #[tauri::command]
-fn update_apps(app: tauri::AppHandle, apps: Vec<AppEntry>) -> Result<(), String> {
-    let json_path = ensure_apps_json(&app).map_err(|e| e.to_string())?;
-    save_apps(&json_path, &apps).map_err(|e| e.to_string())
+fn update_apps(app: AppHandle, apps: Vec<AppEntry>) -> Result<(), String> {
+    ensure_apps_json(&app)
+        .and_then(|json_path| save_apps(&json_path, &apps))
+        .map_err(to_cmd_err)
 }
 
-fn ensure_apps_json(app: &tauri::AppHandle) -> anyhow::Result<PathBuf> {
+fn ensure_apps_json(app: &AppHandle) -> Result<PathBuf> {
     // 1. Find (or create) the user config dir
     let config_dir = app.path().app_config_dir()
         .map_err(|e| anyhow::anyhow!("failed to get app_config_dir: {e}"))?;
@@ -590,10 +555,11 @@ fn ensure_apps_json(app: &tauri::AppHandle) -> anyhow::Result<PathBuf> {
 }
 
 
+/// `cache_dir` must already exist (see `ensure_icocache_dir`).
 pub fn extract_icon_cached(
     exe_path: &Path,
     cache_dir: &Path,
-) -> anyhow::Result<PathBuf> {
+) -> Result<PathBuf> {
     // 1. Compute the cache key
     let hash = icon_cache_key(exe_path)?;
     let file_name = format!("{hash}.png");
@@ -605,13 +571,10 @@ pub fn extract_icon_cached(
         return Ok(out_path);
     }
 
-    // 3. Ensure cache directory exists
-    fs::create_dir_all(cache_dir)?;
-
-    // 4. Extract largest icon → PNG bytes
+    // 3. Extract largest icon → PNG bytes
     let png_bytes = extract_largest_icon_png(exe_path)?;
 
-    // 5. Write to disk
+    // 4. Write to disk
     fs::write(&out_path, png_bytes)?;
 
     Ok(out_path)
@@ -652,14 +615,13 @@ async fn launch_app(exe: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
-fn return_position(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        // Resize first so BottomCenter is computed from the dock size
-        let _ = win.set_size(tauri::Size::Physical(
-            tauri::PhysicalSize::new(650, 210)
-        ));
-        let _ = win.move_window(Position::BottomCenter);
-    }
+/// Brings the main window back from minimized/hidden and focuses it.
+fn show_main(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let window = app.get_webview_window("main")?;
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    Some(window)
 }
 
 /// Moves the dock directly above the desktop, wherever the desktop is in the stack.
@@ -729,85 +691,66 @@ pub fn run() {
             }
 
             let _tray = TrayIconBuilder::new()
-            .menu(&menu)
-            .show_menu_on_left_click(false)
-            .on_tray_icon_event(|tray, event| match event {
-                TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-                } => {
-                // let's show and focus the main window when the tray is clicked
-                let app = tray.app_handle();
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-                }
-                _ => {}
-            })
-            .on_menu_event(|app, event| match event.id.as_ref() {
-                "open" => {
-                    let config_dir = match app.path().app_config_dir() {
-                    Ok(path) => path.to_string_lossy().into_owned(),
-                    Err(err) => {
-                        eprintln!("Failed to get config dir: {err}");
-                        return;
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main(tray.app_handle());
+                    }
+                })
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => match app.path().app_config_dir() {
+                        Ok(path) => {
+                            let _ = app.opener().open_path(path.to_string_lossy(), None::<&str>);
                         }
-                    };
-                    let _ = app.opener().open_path(config_dir, None::<&str>);
-                }
-                "refresh" => {
-                    // Off the main thread like the refresh_apps command; push the result to the frontend
-                    let app = app.clone();
-                    tauri::async_runtime::spawn_blocking(move || match refresh_apps_impl(&app) {
-                        Ok(apps) => {
-                            let _ = app.emit("apps-updated", apps);
-                        }
-                        Err(err) => {
-                            eprintln!("Failed to refresh apps: {err}");
-                            let _ = app.emit("apps-refresh-failed", err);
-                        }
-                    });
-                }
-                "edit" => {
-                        //println!("edit menu item was clicked");
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.unminimize();
-                            let _ = window.show();
-                            let _ = window.set_focus();
+                        Err(err) => eprintln!("Failed to get config dir: {err}"),
+                    },
+                    "refresh" => {
+                        // Off the main thread like the refresh_apps command; push the result to the frontend
+                        let app = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || match refresh_apps_impl(&app) {
+                            Ok(apps) => {
+                                let _ = app.emit("apps-updated", apps);
+                            }
+                            Err(err) => {
+                                let err = to_cmd_err(err);
+                                eprintln!("Failed to refresh apps: {err}");
+                                let _ = app.emit("apps-refresh-failed", err);
+                            }
+                        });
+                    }
+                    "edit" => {
+                        if let Some(window) = show_main(app) {
                             let _ = window.set_size(tauri::Size::Physical(
-                                tauri::PhysicalSize::new(1050, 1050)
+                                tauri::PhysicalSize::new(EDITOR_SIZE.0, EDITOR_SIZE.1)
                             ));
-    
                             let _ = window.center();
                         }
                         let _ = app.emit("show-editor", ());
                     }
-                "quit" => {
-                    println!("quit menu item was clicked");
-                        app.exit(0);
-                    }
-                _ => {
-                    println!("menu item {:?} not handled", event.id);
-                }
-            })
+                    "quit" => app.exit(0),
+                    other => eprintln!("menu item {other:?} not handled"),
+                })
+                .icon(app.default_window_icon().unwrap().clone())
+                .build(app)?;
 
-
-            .icon(app.default_window_icon().unwrap().clone())
-            .build(app)?;
-            // let handle = app.handle();
-            ensure_apps_json(&app.handle())?;
-            //println!("Using apps.json at: {}", json_path.display());
-            // handle cache dir
-            ensure_icocache_dir(&app.handle())?;
-            //println!("Icon cache directory: {}", cache_dir.display());
-            
+            ensure_apps_json(app.handle())?;
+            ensure_icocache_dir(app.handle())?;
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_apps, refresh_apps, launch_app, update_apps])
+        .invoke_handler(tauri::generate_handler![
+            get_apps,
+            refresh_apps,
+            reset_window,
+            launch_app,
+            update_apps
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
